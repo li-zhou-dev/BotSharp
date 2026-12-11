@@ -13,6 +13,16 @@ public class AgentTurnCallbacks
     public Func<string, Task>? OnIndication { get; init; }
 
     /// <summary>
+    /// The indication of a tool the agent calls, as it starts ("Reading work order"). Said like any indication, and kept in
+    /// the history once said (<see cref="NoteIndicationSaid"/>). Null: <see cref="OnIndication"/>.
+    /// </summary>
+    /// <remarks>
+    /// Apart from <see cref="OnIndication"/>, which also carries the lines a flow says mid-turn through the hub and keeps
+    /// itself: those would be kept twice.
+    /// </remarks>
+    public Func<string, Task>? OnToolIndication { get; init; }
+
+    /// <summary>
     /// When set, the turn streams: called for each piece of reply text as the model writes it
     /// </summary>
     public Func<string, Task>? OnStreamText { get; init; }
@@ -61,33 +71,58 @@ public class AgentTurnCallbacks
     public string? LastReplyLine { get; set; }
     public string? LastReplyHeard { get; set; }
 
-    private readonly List<(string Text, DateTime SaidUtc)> _fillers = [];
+    private readonly List<(string Text, DateTime SaidUtc, string Label)> _said = [];
 
     /// <summary>
     /// Notes a filler said while the agent works on the reply ("One moment, please."), to be kept in the history out of
     /// the agent's context, so what the caller heard is all there
     /// </summary>
-    public void NoteFillerSaid(string text)
+    public void NoteFillerSaid(string text) => NoteSaid(text, ConversationRelayLabels.Filler);
+
+    /// <summary>
+    /// Notes a tool's indication said while the agent works on the reply ("Reading work order"), to be kept in the history
+    /// with its own label (<see cref="ConversationRelayLabels.Indication"/>) and out of the agent's context, as a filler is
+    /// </summary>
+    public void NoteIndicationSaid(string text) => NoteSaid(text, ConversationRelayLabels.Indication);
+
+    private void NoteSaid(string text, string label)
     {
-        lock (_fillers)
+        lock (_said)
         {
-            _fillers.Add((text, DateTime.UtcNow));
+            _said.Add((text, DateTime.UtcNow, label));
         }
     }
 
     /// <summary>
-    /// The fillers said and not kept yet, oldest first; each is taken once
+    /// The fillers and indications said and not kept yet, oldest first, with what each was
+    /// (<see cref="ConversationRelayLabels"/>); each is taken once
     /// </summary>
     /// <remarks>
     /// The turn takes them as it stores its reply, to keep them just ahead of it. The flow takes what is left once the
-    /// turn is over: the fillers of a turn that failed, ran past its time or stored no reply, lost otherwise.
+    /// turn is over: the lines of a turn that failed, ran past its time or stored no reply, lost otherwise.
     /// </remarks>
+    public List<(string Text, DateTime SaidUtc, string Label)> TakeSaidLines()
+    {
+        lock (_said)
+        {
+            var taken = _said.ToList();
+            _said.Clear();
+            return taken;
+        }
+    }
+
+    /// <summary>
+    /// The fillers said and not kept yet, oldest first; each is taken once. Indications are left for
+    /// <see cref="TakeSaidLines"/>.
+    /// </summary>
     public List<(string Text, DateTime SaidUtc)> TakeFillers()
     {
-        lock (_fillers)
+        lock (_said)
         {
-            var taken = _fillers.ToList();
-            _fillers.Clear();
+            var taken = _said.Where(line => line.Label == ConversationRelayLabels.Filler)
+                .Select(line => (line.Text, line.SaidUtc))
+                .ToList();
+            _said.RemoveAll(line => line.Label == ConversationRelayLabels.Filler);
             return taken;
         }
     }

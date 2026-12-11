@@ -259,6 +259,63 @@ public class ConversationRelayKeptLinesTests
         Assert.Equal(new bool?[] { null, null }, call.Socket.SentInterruptible());
     }
 
+    // A tool's indication (OnToolIndication) is kept with its turn; a line a flow says through the hub (OnIndication) is
+    // the flow's to keep
+
+    [Theory]
+    [InlineData("Reading work order", "Reading work order")]
+    // A prompt's configured text is what was said
+    [InlineData("#hold-on-1", Filler)]
+    public async Task A_tool_s_indication_is_kept_as_said_when_the_turn_keeps_no_reply(string indication, string said)
+    {
+        var call = Call.Start(Settings(relay => relay.ResponseWatchdogIntervals = []), async (_, callbacks) =>
+        {
+            await callbacks.OnToolIndication!(indication);
+            await callbacks.OnIndication!("Let me check on that.");
+            return null;
+        });
+
+        await WaitUntil(() => call.Kept.Count == 1);
+        await call.HangUpAsync();
+
+        Assert.Equal(new[] { said, "Let me check on that." }, call.Socket.SentTexts());
+        Assert.Equal(new[] { (said, ConversationRelayLabels.Indication) }, call.Kept.Select(kept => (kept.Text, kept.Label)));
+    }
+
+    [Fact]
+    public async Task A_tool_s_indication_the_turn_kept_with_its_reply_is_not_kept_again()
+    {
+        const string reply = "It is booked for Monday.";
+        List<(string Text, DateTime SaidUtc, string Label)>? taken = null;
+        var call = Call.Start(Settings(relay => relay.ResponseWatchdogIntervals = []), async (_, callbacks) =>
+        {
+            await callbacks.OnToolIndication!("Reading work order");
+            // Where TwilioConversationProcessor takes them, as it stores the reply
+            taken = callbacks.TakeSaidLines();
+            return new AssistantMessage { Content = reply };
+        });
+
+        await WaitUntil(() => call.Socket.SentTexts().Contains(reply));
+        await call.HangUpAsync();
+
+        Assert.Equal(new[] { ("Reading work order", ConversationRelayLabels.Indication) },
+            taken!.Select(line => (line.Text, line.Label)));
+        Assert.Empty(call.Kept);
+    }
+
+    [Fact]
+    public void Taking_the_fillers_leaves_the_indications()
+    {
+        var callbacks = new AgentTurnCallbacks();
+        callbacks.NoteFillerSaid(Filler);
+        callbacks.NoteIndicationSaid("Reading work order");
+
+        Assert.Equal(new[] { Filler }, callbacks.TakeFillers().Select(line => line.Text));
+        Assert.Equal(new[] { ("Reading work order", ConversationRelayLabels.Indication) },
+            callbacks.TakeSaidLines().Select(line => (line.Text, line.Label)));
+        Assert.Empty(callbacks.TakeSaidLines());
+    }
+
     // What the voice says (ITwilioSpeechHook): the voice's words go out, the session keeps the model's
 
     [Fact]

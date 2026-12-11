@@ -632,9 +632,12 @@ public class ConversationRelaySession
         while (true)
         {
             var stream = _relay.StreamReplies;
-            var callbacks = new AgentTurnCallbacks
+            AgentTurnCallbacks callbacks = null!;
+            callbacks = new AgentTurnCallbacks
             {
-                OnIndication = SpeakToolIndicationAsync,
+                OnIndication = indication => SpeakToolIndicationAsync(indication, keepAs: null),
+                // Noted on this turn's callbacks, which the turn takes as it stores its reply
+                OnToolIndication = indication => SpeakToolIndicationAsync(indication, keepAs: callbacks),
                 OnTurnStarted = ReadFlowAtTurnStartAsync,
                 OnStreamText = stream ? StreamTextAsync : null,
                 OnStreamStarted = stream ? StartStreamAsync : null,
@@ -1289,14 +1292,14 @@ public class ConversationRelaySession
     }
 
     /// <summary>
-    /// Keeps the fillers of a turn that it didn't keep itself: it failed, ran past its time, or stored no reply. Call once
-    /// the turn can say nothing more.
+    /// Keeps the fillers and tool indications of a turn that it didn't keep itself: it failed, ran past its time, or stored
+    /// no reply. Call once the turn can say nothing more.
     /// </summary>
     private async Task KeepFillersLeftAsync(AgentTurnCallbacks callbacks)
     {
-        foreach (var (text, saidUtc) in callbacks.TakeFillers())
+        foreach (var (text, saidUtc, label) in callbacks.TakeSaidLines())
         {
-            await KeepSaidAsync(text, ConversationRelayLabels.Filler, saidUtc);
+            await KeepSaidAsync(text, label, saidUtc);
         }
     }
 
@@ -1593,7 +1596,9 @@ public class ConversationRelaySession
         }
     }
 
-    private async Task SpeakToolIndicationAsync(string indication)
+    /// <param name="keepAs">The turn whose history keeps what was said of a tool's indication; null keeps nothing (a flow
+    /// that says a line through the hub keeps it itself)</param>
+    private async Task SpeakToolIndicationAsync(string indication, AgentTurnCallbacks? keepAs)
     {
         MarkToolCalled();
         lock (_sync)
@@ -1604,7 +1609,14 @@ public class ConversationRelaySession
                 return;
             }
         }
-        await SpeakIndicationAsync(indication);
+        var said = await SpeakIndicationAsync(indication);
+        if (keepAs != null)
+        {
+            foreach (var text in said)
+            {
+                keepAs.NoteIndicationSaid(text);
+            }
+        }
     }
 
     private async Task CloseUtteranceBeforeToolAsync()
@@ -1623,42 +1635,50 @@ public class ConversationRelaySession
     /// into them with no words after it, so the caller heard neither (dev call 4bcd88e1); the reply after them, kept
     /// uninterrupted, played whole.
     /// </remarks>
-    private async Task SpeakIndicationAsync(string indication)
+    /// <returns>The text of each part that went out, in order; a recording played has no text and is left out</returns>
+    private async Task<List<string>> SpeakIndicationAsync(string indication)
     {
         await CloseUtteranceAsync();
         var keep = ReadKeepUninterrupted();
+        var said = new List<string>();
         foreach (var segment in indication.Split('|'))
         {
             var text = segment.Trim();
             if (text.StartsWith('#'))
             {
-                await SpeakPromptAsync(text.Substring(1), fallbackText: null);
+                if (await SpeakPromptAsync(text.Substring(1), fallbackText: null) is { } promptText)
+                {
+                    said.Add(promptText);
+                }
             }
-            else
+            else if (await SpeakAsync(text, keepUninterrupted: keep))
             {
-                await SpeakAsync(text, keepUninterrupted: keep);
+                said.Add(text);
             }
         }
+        return said;
     }
 
     /// <summary>
     /// Speaks a prerecorded prompt's configured text so the voice matches; without one, plays the recording.
     /// </summary>
     /// <param name="canSpeak">Extra condition, checked under <see cref="_sync"/> once the send lock is held</param>
-    private async Task SpeakPromptAsync(string name, string? fallbackText, Func<bool>? canSpeak = null)
+    /// <returns>The text said; null when nothing went out, or a recording was played</returns>
+    private async Task<string?> SpeakPromptAsync(string name, string? fallbackText, Func<bool>? canSpeak = null)
     {
         if (_settings.PromptTexts.TryGetValue(name, out var text) && !string.IsNullOrWhiteSpace(text))
         {
-            await SpeakAsync(text, canSpeak);
+            return await SpeakAsync(text, canSpeak) ? text : null;
         }
         else if (fallbackText != null)
         {
-            await SpeakAsync(fallbackText, canSpeak);
+            return await SpeakAsync(fallbackText, canSpeak) ? fallbackText : null;
         }
         else
         {
             await SpeakIfAsync(() => !_ended && (canSpeak?.Invoke() ?? true),
                 new { type = "play", source = $"{_settings.CallbackHost}/twilio/{name}.mp3" }, TimeSpan.FromSeconds(3));
+            return null;
         }
     }
 

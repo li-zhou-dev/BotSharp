@@ -59,9 +59,16 @@ public static class TwilioConversationProcessor
             {
                 ChatEvent.OnIndicationReceived, async data =>
                 {
-                    if (callbacks?.OnIndication != null && !string.IsNullOrEmpty(data.Data.Indication))
+                    if (string.IsNullOrEmpty(data.Data.Indication))
                     {
-                        await callbacks.OnIndication(data.Data.Indication);
+                        return;
+                    }
+                    // A tool's indication is kept once said; a line a flow pushes on the caller's message, it keeps itself
+                    var fromTool = data.Data.Role == AgentRole.Function || !string.IsNullOrEmpty(data.Data.FunctionName);
+                    var say = fromTool ? callbacks?.OnToolIndication ?? callbacks?.OnIndication : callbacks?.OnIndication;
+                    if (say != null)
+                    {
+                        await say(data.Data.Indication);
                     }
                 }
             }
@@ -157,7 +164,7 @@ public static class TwilioConversationProcessor
                     // Said while the agent worked on the reply: the reply is appended once this returns, so they go in
                     // ahead of it
                     await KeepSaidLines(sp, message.AgentId, message.ConversationId, inputMsg.MessageId,
-                        ConversationRelayLabels.Filler, callbacks?.TakeFillers() ?? []);
+                        callbacks?.TakeSaidLines() ?? []);
                     // What the caller is told, which a rewrite below must not change
                     var spoken = msg.Content;
                     RewriteForHistory(msg, callbacks);
@@ -257,8 +264,16 @@ public static class TwilioConversationProcessor
     /// </summary>
     /// <param name="messageId">The caller message the lines go with; null gives each line a message of its own</param>
     /// <param name="label">What the lines were (<see cref="ConversationRelayLabels"/>), kept as their MessageLabel</param>
-    public static async Task KeepSaidLines(IServiceProvider sp, string agentId, string conversationId, string? messageId,
+    public static Task KeepSaidLines(IServiceProvider sp, string agentId, string conversationId, string? messageId,
         string label, IReadOnlyCollection<(string Text, DateTime SaidUtc)> lines)
+    {
+        return KeepSaidLines(sp, agentId, conversationId, messageId,
+            lines.Select(line => (line.Text, line.SaidUtc, label)).ToList());
+    }
+
+    /// <param name="lines">The lines, each with what it was (<see cref="ConversationRelayLabels"/>), oldest first</param>
+    public static async Task KeepSaidLines(IServiceProvider sp, string agentId, string conversationId, string? messageId,
+        IReadOnlyCollection<(string Text, DateTime SaidUtc, string Label)> lines)
     {
         if (lines.Count == 0)
         {
@@ -269,7 +284,7 @@ public static class TwilioConversationProcessor
         {
             CurrentAgentId = agentId,
             MessageId = messageId ?? Guid.NewGuid().ToString(),
-            MessageLabel = label,
+            MessageLabel = line.Label,
             CreatedAt = line.SaidUtc,
             ExcludeFromContext = true
         }).ToList();
